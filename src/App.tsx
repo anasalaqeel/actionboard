@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
 interface ButtonConfig {
@@ -12,39 +13,49 @@ interface ButtonConfig {
   value: string;
   args: string[];
   volume?: number;
+  hotkeyCodes?: number[];
+  hotkeyName?: string;
 }
 
 const playBeep = async (volume: number = 100, deviceId?: string) => {
-  const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-  
-  if (ctx.state === "suspended") {
-    await ctx.resume();
-  }
-  
-  if (deviceId && deviceId !== "default" && deviceId.trim() !== "" && typeof (ctx as any).setSinkId === "function") {
-    try {
-      await (ctx as any).setSinkId(deviceId);
-    } catch (e) {
-      console.error("Failed to set sink ID for AudioContext:", e);
+  return new Promise<void>(async (resolve) => {
+    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+    activePlayback.audioContexts.push(ctx);
+    
+    if (ctx.state === "suspended") {
+      await ctx.resume();
     }
-  }
+    
+    if (deviceId && deviceId !== "default" && deviceId.trim() !== "" && typeof (ctx as any).setSinkId === "function") {
+      try {
+        await (ctx as any).setSinkId(deviceId);
+      } catch (e) {
+        console.error("Failed to set sink ID for AudioContext:", e);
+      }
+    }
 
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  
-  osc.type = "sine";
-  osc.frequency.setValueAtTime(523.25, ctx.currentTime);
-  osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1);
-  
-  const volumeMultiplier = volume / 100;
-  gain.gain.setValueAtTime(0.2 * volumeMultiplier, ctx.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.4);
-  
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  
-  osc.start();
-  osc.stop(ctx.currentTime + 0.4);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(523.25, ctx.currentTime);
+    osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1);
+    
+    const volumeMultiplier = volume / 100;
+    gain.gain.setValueAtTime(0.2 * volumeMultiplier, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.4);
+    
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    
+    osc.start();
+    osc.stop(ctx.currentTime + 0.4);
+    
+    setTimeout(() => {
+      activePlayback.audioContexts = activePlayback.audioContexts.filter(c => c !== ctx);
+      resolve();
+    }, 400);
+  });
 };
 
 const getMimeType = (path: string) => {
@@ -66,32 +77,42 @@ const base64ToBlob = (base64: string, mimeType: string) => {
 };
 
 const playCustomAudio = async (base64Data: string, filePath: string, volume: number = 100, deviceId?: string) => {
-  try {
-    const mimeType = getMimeType(filePath);
-    const blob = base64ToBlob(base64Data, mimeType);
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    
-    activePlayback.audioElements.push(audio);
-    audio.onended = () => {
-      activePlayback.audioElements = activePlayback.audioElements.filter(a => a !== audio);
-    };
+  return new Promise<void>(async (resolve, reject) => {
+    try {
+      const mimeType = getMimeType(filePath);
+      const blob = base64ToBlob(base64Data, mimeType);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      
+      activePlayback.audioElements.push(audio);
+      audio.onended = () => {
+        activePlayback.audioElements = activePlayback.audioElements.filter(a => a !== audio);
+        URL.revokeObjectURL(url);
+        resolve();
+      };
+      
+      audio.onerror = (e) => {
+        activePlayback.audioElements = activePlayback.audioElements.filter(a => a !== audio);
+        URL.revokeObjectURL(url);
+        reject(e);
+      };
 
-    audio.volume = volume / 100;
-    
-    if (deviceId && deviceId !== "default" && deviceId.trim() !== "" && typeof (audio as any).setSinkId === "function") {
-      try {
-        await (audio as any).setSinkId(deviceId);
-      } catch (e) {
-        console.error("Failed to set sink ID for HTMLAudioElement:", e);
+      audio.volume = volume / 100;
+      
+      if (deviceId && deviceId !== "default" && deviceId.trim() !== "" && typeof (audio as any).setSinkId === "function") {
+        try {
+          await (audio as any).setSinkId(deviceId);
+        } catch (e) {
+          console.error("Failed to set sink ID for HTMLAudioElement:", e);
+        }
       }
+      
+      await audio.play();
+    } catch (e) {
+      console.error("Failed to play custom audio on frontend:", e);
+      reject(e);
     }
-    
-    await audio.play();
-  } catch (e) {
-    console.error("Failed to play custom audio on frontend:", e);
-    alert("Audio playback failed: " + e);
-  }
+  });
 };
 
 interface ActivePlayback {
@@ -102,6 +123,17 @@ interface ActivePlayback {
 const activePlayback: ActivePlayback = {
   audioElements: [],
   audioContexts: []
+};
+
+const getFriendlyKeyName = (key: string) => {
+  if (key === " ") return "Spacebar";
+  if (key === "Control") return "Ctrl";
+  if (key === "Escape") return "Esc";
+  if (key === "ArrowUp") return "Up Arrow";
+  if (key === "ArrowDown") return "Down Arrow";
+  if (key === "ArrowLeft") return "Left Arrow";
+  if (key === "ArrowRight") return "Right Arrow";
+  return key.charAt(0).toUpperCase() + key.slice(1);
 };
 
 const stopAllSounds = () => {
@@ -144,22 +176,46 @@ export default function App() {
   const [monitorSound, setMonitorSound] = useState<boolean>(true);
   const [opacity, setOpacity] = useState<number>(100);
 
+  const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(true);
+
+  // Global hotkeys settings
+  const [isRecordingHotkey, setIsRecordingHotkey] = useState<boolean>(false);
+
   // Dragging support for borderless window (pressing and dragging anywhere)
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Refs for static event listeners
+  const buttonsRef = useRef<ButtonConfig[]>([]);
+  const handleActionRef = useRef<(btn: ButtonConfig) => Promise<void>>(async () => {});
+  const activeKeysRef = useRef<Set<number>>(new Set());
+  const recordedKeysRef = useRef<Map<number, string>>(new Map());
+
+  const syncHotkeysWithBackend = (updatedButtons: ButtonConfig[]) => {
+    const hotkeys = updatedButtons
+      .filter(b => b.hotkeyCodes !== undefined && b.hotkeyCodes.length > 0)
+      .map(b => ({
+        button_id: b.id,
+        vk_codes: b.hotkeyCodes!
+      }));
+    invoke("update_hotkeys", { hotkeys });
+  };
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return; // Only left click drag
     
     const target = e.target as HTMLElement;
-    // Do not initiate window drag when interacting with actual inputs, select options, or the close/settings control buttons
+    // Do not initiate window drag when interacting with active inputs, buttons, or panels
     if (
       target.tagName === "INPUT" ||
       target.tagName === "SELECT" ||
       target.tagName === "OPTION" ||
       target.tagName === "TEXTAREA" ||
       target.closest(".btn-browse") ||
-      target.closest(".close-toggle-btn") ||
-      target.closest(".settings-toggle-btn")
+      target.closest(".window-control-btn") ||
+      target.closest(".deck-btn") ||
+      target.closest(".add-btn") ||
+      target.closest(".panel-close-btn") ||
+      target.closest(".edit-panel")
     ) {
       return;
     }
@@ -190,25 +246,6 @@ export default function App() {
     dragStartRef.current = null;
   };
 
-  // Resize Tauri window dynamically based on state (no borders overhead for frameless window)
-  const adjustWindowSize = (isEditing: boolean, isSettings: boolean, buttonCount: number) => {
-    const totalSlots = buttonCount + 1; // buttons + Add button
-    const padding = 24; // left/right padding of wrapper
-    const baseWidth = (72 * totalSlots) + (8 * (totalSlots - 1)) + padding;
-    
-    let width = baseWidth;
-    let height = 88; // Tightly fits 72px buttons + 8px top/bottom padding
-    
-    if (isEditing) {
-      height = 410;
-      if (width < 450) width = 450;
-    } else if (isSettings) {
-      height = 220;
-      if (width < 450) width = 450;
-    }
-    
-    invoke("resize_window", { width, height });
-  };
 
   useEffect(() => {
     // 1. Load buttons
@@ -240,12 +277,118 @@ export default function App() {
       currentOpacity = parseInt(savedOpacity);
       setOpacity(currentOpacity);
     }
-    
-    // Auto size on startup
-    adjustWindowSize(false, false, initialButtons.length);
+
+    // 4. Load always-on-top setting
+    const savedAot = localStorage.getItem("actionboard_always_on_top");
+    const aot = savedAot !== null ? savedAot === "true" : true;
+    setAlwaysOnTop(aot);
+    invoke("set_always_on_top", { enabled: aot });
 
     loadAudioDevices();
+    syncHotkeysWithBackend(initialButtons);
   }, []);
+
+  // Auto-resize window to fit actual rendered content — DOM measurement avoids formula drift
+  useLayoutEffect(() => {
+    const grid = document.querySelector(".deck-grid") as HTMLElement | null;
+    if (!grid) return;
+
+    const gridW = grid.scrollWidth;
+    const paddingH = 40; // 20px left + 20px right from grid-wrapper
+    let width = gridW + paddingH + 8; // 8px buffer for border + border-radius
+    let height = 128; // 32px title + 96px grid zone
+
+    if (editingBtn) {
+      height = 520;
+      if (width < 480) width = 480;
+    } else if (showSettings) {
+      height = 360;
+      if (width < 480) width = 480;
+    }
+
+    invoke("resize_window", { width, height });
+  }, [buttons.length, editingBtn, showSettings]);
+
+  // Listen to keyboard events to record a button's global hotkey combination
+  useEffect(() => {
+    if (!isRecordingHotkey || !editingBtn) {
+      activeKeysRef.current.clear();
+      recordedKeysRef.current.clear();
+      return;
+    }
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const keyCode = e.keyCode;
+      const keyName = getFriendlyKeyName(e.key);
+
+      activeKeysRef.current.add(keyCode);
+      recordedKeysRef.current.set(keyCode, keyName);
+
+      // Show current combo while keys are held
+      const currentComboName = Array.from(recordedKeysRef.current.values()).join(" + ");
+      setEditingBtn((prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          hotkeyName: currentComboName
+        };
+      });
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const keyCode = e.keyCode;
+      activeKeysRef.current.delete(keyCode);
+
+      // Finalize when all keys are released
+      if (activeKeysRef.current.size === 0 && recordedKeysRef.current.size > 0) {
+        const finalKeyCodes = Array.from(recordedKeysRef.current.keys());
+        const finalKeyNames = Array.from(recordedKeysRef.current.values()).join(" + ");
+
+        setEditingBtn((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            hotkeyCodes: finalKeyCodes,
+            hotkeyName: finalKeyNames
+          };
+        });
+
+        setIsRecordingHotkey(false);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("keyup", handleKeyUp, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("keyup", handleKeyUp, true);
+    };
+  }, [isRecordingHotkey]);
+
+  // Dynamically control window focusability to keep game focused during sound triggers
+  useEffect(() => {
+    const isFocusable = editingBtn !== null || showSettings;
+    
+    const applyFocusability = async () => {
+      try {
+        await invoke("set_window_focusable", { focusable: isFocusable });
+        if (isFocusable) {
+          const appWindow = getCurrentWindow();
+          await appWindow.setFocus();
+        }
+      } catch (err) {
+        console.error("Failed to set window focusability:", err);
+      }
+    };
+
+    applyFocusability();
+  }, [editingBtn, showSettings]);
 
   const loadAudioDevices = async () => {
     try {
@@ -282,6 +425,14 @@ export default function App() {
     localStorage.setItem("actionboard_opacity", value.toString());
   };
 
+  const handleAlwaysOnTopChange = (enabled: boolean) => {
+    setAlwaysOnTop(enabled);
+    localStorage.setItem("actionboard_always_on_top", enabled ? "true" : "false");
+    invoke("set_always_on_top", { enabled });
+  };
+
+
+
   const handleAction = async (btn: ButtonConfig) => {
     if (editingBtn || showSettings) return; // Prevent action triggering while in configurations
     
@@ -298,20 +449,25 @@ export default function App() {
 
       if (activeConfig.actionType === "sound") {
         if (activeConfig.value === "beep") {
-          await playBeep(vol, selectedDevice);
+          const promises = [];
+          promises.push(playBeep(vol, selectedDevice));
           if (monitorSound && selectedDevice !== "default") {
-            await playBeep(vol, "default");
+            promises.push(playBeep(vol, "default"));
           }
+          await Promise.all(promises);
         } else {
           if (!activeConfig.value) {
             alert("No audio file selected. Please configure a valid sound file path (or choose Built-in Beep).");
             return;
           }
           const base64 = await invoke<string>("load_audio_file", { path: activeConfig.value });
-          await playCustomAudio(base64, activeConfig.value, vol, selectedDevice);
+          
+          const promises = [];
+          promises.push(playCustomAudio(base64, activeConfig.value, vol, selectedDevice));
           if (monitorSound && selectedDevice !== "default") {
-            await playCustomAudio(base64, activeConfig.value, vol, "default");
+            promises.push(playCustomAudio(base64, activeConfig.value, vol, "default"));
           }
+          await Promise.all(promises);
         }
       } else if (activeConfig.actionType === "program") {
         await invoke("execute_program", { path: activeConfig.value, args: activeConfig.args });
@@ -324,15 +480,32 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    buttonsRef.current = buttons;
+    handleActionRef.current = handleAction;
+  });
+
+  // Listen to global hotkey events from Rust
+  useEffect(() => {
+    const unlisten = listen<number>("hotkey-pressed", (event) => {
+      const buttonId = event.payload;
+      const btn = buttonsRef.current.find(b => b.id === buttonId);
+      if (btn) {
+        handleActionRef.current(btn);
+      }
+    });
+    return () => {
+      unlisten.then(f => f());
+    };
+  }, []);
+
   const startEditing = (btn: ButtonConfig) => {
-    setShowSettings(false); // Close settings panel if open
+    setShowSettings(false);
     setEditingBtn({ ...btn });
-    adjustWindowSize(true, false, buttons.length);
   };
 
   const cancelEditing = () => {
     setEditingBtn(null);
-    adjustWindowSize(false, false, buttons.length);
   };
 
   const saveEdit = () => {
@@ -340,6 +513,7 @@ export default function App() {
     const updated = buttons.map(b => b.id === editingBtn.id ? editingBtn : b);
     setButtons(updated);
     saveToLocalStorage(updated);
+    syncHotkeysWithBackend(updated);
     cancelEditing();
   };
 
@@ -348,13 +522,13 @@ export default function App() {
     const updated = buttons.filter(b => b.id !== editingBtn.id);
     setButtons(updated);
     saveToLocalStorage(updated);
+    syncHotkeysWithBackend(updated);
     setEditingBtn(null);
-    adjustWindowSize(false, false, updated.length);
   };
 
   const addNewButton = () => {
     if (editingBtn || showSettings) return;
-    
+
     const newId = buttons.length > 0 ? Math.max(...buttons.map(b => b.id)) + 1 : 1;
     const newBtn: ButtonConfig = {
       id: newId,
@@ -366,21 +540,16 @@ export default function App() {
       args: [],
       volume: 100
     };
-    
+
     const updated = [...buttons, newBtn];
     setButtons(updated);
     saveToLocalStorage(updated);
-    
     setEditingBtn(newBtn);
-    adjustWindowSize(true, false, updated.length);
   };
 
   const toggleSettings = () => {
-    if (editingBtn) return; // Prevent setting toggle while configuring a button
-    
-    const nextState = !showSettings;
-    setShowSettings(nextState);
-    adjustWindowSize(false, nextState, buttons.length);
+    if (editingBtn) return;
+    setShowSettings(prev => !prev);
   };
 
   return (
@@ -391,295 +560,357 @@ export default function App() {
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
     >
-      {/* 1xN button deck area + Add Button + Settings Button */}
-      <div className="grid-wrapper">
-        <div className="deck-grid">
-          {buttons.map((btn) => {
-            const isEmpty = btn.actionType === "none";
-            return (
-              <div 
-                key={btn.id} 
-                className={`deck-btn ${isEmpty ? "empty-btn" : btn.color}`} 
-                onClick={() => handleAction(btn)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  startEditing(btn);
-                }}
-                title={isEmpty ? "Click to configure" : "Left-click to trigger, Right-click to edit"}
-              >
-                <div className="btn-icon">{btn.icon}</div>
-                <div className="btn-label">{btn.label}</div>
-              </div>
-            );
-          })}
-
-          {/* Plus Add Button at the end */}
-          <div 
-            className="add-btn"
-            onClick={addNewButton}
-            title="Click to add a new action button"
+      {/* Sleek cybernetic title bar */}
+      <div className="title-bar">
+        <div className="title-bar-left">
+          <span className={`status-led ${(editingBtn || showSettings) ? "led-active" : "led-idle"}`} title="Overlay active state"></span>
+          <span className="app-title">ACTIONBOARD</span>
+        </div>
+        
+        <div className="title-bar-drag-zone" title="Drag to move ActionBoard"></div>
+        
+        <div className="title-bar-right">
+          <button 
+            type="button"
+            className={`window-control-btn settings-btn ${showSettings ? "active" : ""}`}
+            onClick={toggleSettings}
+            title="Global Settings"
+            disabled={!!editingBtn}
           >
-            <div className="add-btn-icon">＋</div>
-          </div>
+            ⚙️
+          </button>
+          <button 
+            type="button"
+            className="window-control-btn close-btn"
+            onClick={() => invoke("exit_app")}
+            title="Exit ActionBoard"
+          >
+            ✕
+          </button>
         </div>
       </div>
 
-      {/* Floating Settings Button (Out of the main key layout) */}
-      <button 
-        type="button"
-        className={`settings-toggle-btn ${showSettings ? "active" : ""}`}
-        onClick={toggleSettings}
-        title="Open Global Settings"
-      >
-        ⚙️
-      </button>
-
-      {/* Floating Close Button */}
-      <button 
-        type="button"
-        className="close-toggle-btn"
-        onClick={() => invoke("exit_app")}
-        title="Close Application"
-      >
-        ✕
-      </button>
-
-      {/* Dynamic Edit Config Panel */}
-      {editingBtn && (
-        <div className="edit-panel">
-          <div className="edit-header">
-            <h3>Configure Button #{editingBtn.id}</h3>
-          </div>
-          
-          <div className="edit-form">
-            <div className="form-group row-group">
-              <div>
-                <label>Label</label>
-                <input 
-                  type="text" 
-                  value={editingBtn.label} 
-                  onChange={(e) => setEditingBtn({ ...editingBtn, label: e.target.value.toUpperCase() })} 
-                  placeholder="Button label"
-                />
-              </div>
-              <div>
-                <label>Icon (Emoji)</label>
-                <input 
-                  type="text" 
-                  maxLength={2}
-                  value={editingBtn.icon} 
-                  onChange={(e) => setEditingBtn({ ...editingBtn, icon: e.target.value })} 
-                  placeholder="Emoji"
-                />
-              </div>
-              <div>
-                <label>Color</label>
-                <select 
-                  value={editingBtn.color} 
-                  onChange={(e) => setEditingBtn({ ...editingBtn, color: e.target.value })}
+      {/* Main Content Area */}
+      <div className="main-content">
+        <div className="grid-wrapper">
+          <div className="deck-grid">
+            {buttons.map((btn) => {
+              const isEmpty = btn.actionType === "none";
+              return (
+                <div 
+                  key={btn.id} 
+                  className={`deck-btn ${isEmpty ? "empty-btn" : btn.color}`} 
+                  onClick={() => handleAction(btn)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    startEditing(btn);
+                  }}
+                  title={isEmpty ? "Click to configure" : "Left-click to trigger, Right-click to edit"}
                 >
-                  <option value="">Default (Dark)</option>
-                  <option value="color-blue">Blue</option>
-                  <option value="color-red">Red</option>
-                  <option value="color-green">Green</option>
-                  <option value="color-yellow">Yellow</option>
-                  <option value="color-purple">Purple</option>
+                  <div className="btn-glow-layer"></div>
+                  <div className="btn-shine-layer"></div>
+                  <div className="btn-icon">{btn.icon}</div>
+                  <div className="btn-label">{btn.label}</div>
+                </div>
+              );
+            })}
+
+            {/* Plus Add Button at the end */}
+            <div 
+              className="add-btn"
+              onClick={addNewButton}
+              title="Add new action key"
+            >
+              <div className="add-btn-icon">＋</div>
+            </div>
+          </div>
+        </div>
+
+        {/* Dynamic Edit Config Panel */}
+        {editingBtn && (
+          <div className="edit-panel">
+            <div className="edit-header">
+              <h3>Configure Button #{editingBtn.id}</h3>
+              <button type="button" className="panel-close-btn" onClick={cancelEditing} title="Close Editor">✕</button>
+            </div>
+            
+            <div className="edit-form">
+              <div className="form-group row-group">
+                <div>
+                  <label>Label</label>
+                  <input 
+                    type="text" 
+                    value={editingBtn.label} 
+                    onChange={(e) => setEditingBtn({ ...editingBtn, label: e.target.value.toUpperCase() })} 
+                    placeholder="LABEL"
+                  />
+                </div>
+                <div>
+                  <label>Icon</label>
+                  <input 
+                    type="text" 
+                    maxLength={2}
+                    value={editingBtn.icon} 
+                    onChange={(e) => setEditingBtn({ ...editingBtn, icon: e.target.value })} 
+                    placeholder="Emoji"
+                  />
+                </div>
+                <div>
+                  <label>Color Accent</label>
+                  <select 
+                    value={editingBtn.color} 
+                    onChange={(e) => setEditingBtn({ ...editingBtn, color: e.target.value })}
+                  >
+                    <option value="">Default</option>
+                    <option value="color-blue">Blue</option>
+                    <option value="color-red">Red</option>
+                    <option value="color-green">Green</option>
+                    <option value="color-yellow">Yellow</option>
+                    <option value="color-purple">Purple</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="form-group">
+                <label>Action Type</label>
+                <select 
+                  value={editingBtn.actionType} 
+                  onChange={(e) => setEditingBtn({ 
+                    ...editingBtn, 
+                    actionType: e.target.value as any,
+                    value: "", 
+                    args: [] 
+                  })}
+                >
+                  <option value="none">None (Disabled)</option>
+                  <option value="program">Launch Program</option>
+                  <option value="link">Open Web Link</option>
+                  <option value="sound">Play Sound</option>
                 </select>
               </div>
-            </div>
 
-            <div className="form-group">
-              <label>Action Type</label>
-              <select 
-                value={editingBtn.actionType} 
-                onChange={(e) => setEditingBtn({ 
-                  ...editingBtn, 
-                  actionType: e.target.value as any,
-                  value: "", 
-                  args: [] 
-                })}
-              >
-                <option value="none">None (Disabled)</option>
-                <option value="program">Launch Program</option>
-                <option value="link">Open Web Link</option>
-                <option value="sound">Play Sound</option>
-              </select>
-            </div>
+              {editingBtn.actionType === "program" && (
+                <>
+                  <div className="form-group">
+                    <label>Program File Path / Executable</label>
+                    <input 
+                      type="text" 
+                      value={editingBtn.value} 
+                      onChange={(e) => setEditingBtn({ ...editingBtn, value: e.target.value })} 
+                      placeholder="e.g. notepad.exe"
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Arguments (Comma Separated)</label>
+                    <input 
+                      type="text" 
+                      value={editingBtn.args.join(", ")} 
+                      onChange={(e) => setEditingBtn({ 
+                        ...editingBtn, 
+                        args: e.target.value.split(",").map(a => a.trim()).filter(Boolean) 
+                      })} 
+                      placeholder="e.g. --new-window, file.txt"
+                    />
+                  </div>
+                </>
+              )}
 
-            {editingBtn.actionType === "program" && (
-              <>
+              {editingBtn.actionType === "link" && (
                 <div className="form-group">
-                  <label>Program File Path / Executable</label>
+                  <label>Web URL</label>
                   <input 
                     type="text" 
                     value={editingBtn.value} 
                     onChange={(e) => setEditingBtn({ ...editingBtn, value: e.target.value })} 
-                    placeholder="e.g. notepad.exe or C:\Program Files\App\app.exe"
+                    placeholder="https://example.com"
                   />
                 </div>
-                <div className="form-group">
-                  <label>Arguments (Comma Separated)</label>
+              )}
+
+              {editingBtn.actionType === "sound" && (
+                <>
+                  <div className="form-group sound-volume-group">
+                    <label className="range-label">
+                      <span>Volume</span>
+                      <span className="value-badge">{editingBtn.volume !== undefined ? editingBtn.volume : 100}%</span>
+                    </label>
+                    <input 
+                      type="range" 
+                      min="0" 
+                      max="100" 
+                      value={editingBtn.volume !== undefined ? editingBtn.volume : 100}
+                      onChange={(e) => setEditingBtn({ ...editingBtn, volume: parseInt(e.target.value) })}
+                      className="volume-slider"
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>Sound Source</label>
+                    <select 
+                      value={editingBtn.value === "beep" ? "beep" : "custom"} 
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditingBtn({ 
+                          ...editingBtn, 
+                          value: val === "beep" ? "beep" : "" 
+                        });
+                      }}
+                    >
+                      <option value="beep">Built-in Beep</option>
+                      <option value="custom">Custom Audio File (WAV/MP3)</option>
+                    </select>
+                  </div>
+                  {editingBtn.value !== "beep" && (
+                    <div className="form-group">
+                      <label>Audio File Path</label>
+                      <div className="input-with-action">
+                        <input 
+                          type="text" 
+                          value={editingBtn.value} 
+                          onChange={(e) => setEditingBtn({ ...editingBtn, value: e.target.value })} 
+                          placeholder="e.g. C:\sounds\airhorn.mp3"
+                        />
+                        <button 
+                          type="button"
+                          className="btn-browse"
+                          onClick={async () => {
+                            try {
+                              const path = await invoke<string>("select_audio_file");
+                              if (path) {
+                                setEditingBtn({ ...editingBtn, value: path });
+                              }
+                            } catch (e) {
+                              console.error(e);
+                            }
+                          }}
+                        >
+                          Browse
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Global Hotkey Binder */}
+              <div className="form-group hotkey-binder-group">
+                <label>Global Hotkey Shortcut</label>
+                <div className="input-with-action">
                   <input 
                     type="text" 
-                    value={editingBtn.args.join(", ")} 
-                    onChange={(e) => setEditingBtn({ 
-                      ...editingBtn, 
-                      args: e.target.value.split(",").map(a => a.trim()).filter(Boolean) 
-                    })} 
-                    placeholder="e.g. --new-window, file.txt"
+                    readOnly
+                    value={isRecordingHotkey ? "Recording keys..." : (editingBtn.hotkeyName || "None")}
+                    onClick={() => setIsRecordingHotkey(true)}
+                    className={`hotkey-record-input ${isRecordingHotkey ? "recording" : ""}`}
+                    placeholder="Click to bind hotkey..."
                   />
+                  {editingBtn.hotkeyCodes && editingBtn.hotkeyCodes.length > 0 && (
+                    <button 
+                      type="button"
+                      className="btn-clear-hotkey"
+                      onClick={() => {
+                        setEditingBtn({
+                          ...editingBtn,
+                          hotkeyCodes: [],
+                          hotkeyName: "None"
+                        });
+                        setIsRecordingHotkey(false);
+                      }}
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
-              </>
-            )}
+                <span className="help-text">
+                  {isRecordingHotkey 
+                    ? "Press combinations on your keyboard (e.g. V + 1)..." 
+                    : "Click above and hold keys to bind a shortcut. Release all keys to save."}
+                </span>
+              </div>
+            </div>
 
-            {editingBtn.actionType === "link" && (
-              <div className="form-group">
-                <label>Web URL</label>
+            <div className="edit-footer">
+              <button className="btn-clear" onClick={deleteButton}>Delete Key</button>
+              <div className="footer-right">
+                <button className="btn-cancel" onClick={cancelEditing}>Cancel</button>
+                <button className="btn-save" onClick={saveEdit}>Save Action</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Global Settings Panel */}
+        {showSettings && (
+          <div className="edit-panel">
+            <div className="edit-header">
+              <h3>Global System Settings</h3>
+              <button type="button" className="panel-close-btn" onClick={toggleSettings} title="Close Settings">✕</button>
+            </div>
+            
+            <div className="edit-form">
+              {/* Opacity Transparency Slider */}
+              <div className="form-group slider-group">
+                <label className="range-label">
+                  <span>Overlay Opacity</span>
+                  <span className="value-badge">{opacity}%</span>
+                </label>
                 <input 
-                  type="text" 
-                  value={editingBtn.value} 
-                  onChange={(e) => setEditingBtn({ ...editingBtn, value: e.target.value })} 
-                  placeholder="https://example.com"
+                  type="range" 
+                  min="20" 
+                  max="100" 
+                  value={opacity}
+                  onChange={(e) => handleOpacityChange(parseInt(e.target.value))}
+                  className="opacity-slider"
                 />
               </div>
-            )}
 
-            {editingBtn.actionType === "sound" && (
-              <>
-                <div className="form-group" style={{ margin: "4px 0 8px 0" }}>
-                  <label style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", fontWeight: 700, color: "var(--text-dim)" }}>
-                    <span>Volume</span>
-                    <span>{editingBtn.volume !== undefined ? editingBtn.volume : 100}%</span>
-                  </label>
-                  <input 
-                    type="range" 
-                    min="0" 
-                    max="100" 
-                    value={editingBtn.volume !== undefined ? editingBtn.volume : 100}
-                    onChange={(e) => setEditingBtn({ ...editingBtn, volume: parseInt(e.target.value) })}
-                    style={{ cursor: "pointer", padding: 0, width: "100%", accentColor: "#3b82f6" }}
+              {/* Audio Output Selector */}
+              <div className="form-group">
+                <label>Audio Output Device</label>
+                <select 
+                  value={selectedDevice} 
+                  onChange={(e) => handleDeviceChange(e.target.value)}
+                >
+                  <option value="default">Default System Audio Device</option>
+                  {devices.map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Audio Device (${d.deviceId.slice(0, 5)})`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Hear Yourself Option */}
+              <div className="form-group checkbox-group">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={monitorSound}
+                    onChange={(e) => handleMonitorChange(e.target.checked)}
                   />
-                </div>
+                  <span>Monitor output sound in headset (Hear self)</span>
+                </label>
+              </div>
 
-                <div className="form-group">
-                  <label>Sound Source</label>
-                  <select 
-                    value={editingBtn.value === "beep" ? "beep" : "custom"} 
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setEditingBtn({ 
-                        ...editingBtn, 
-                        value: val === "beep" ? "beep" : "" 
-                      });
-                    }}
-                  >
-                    <option value="beep">Built-in Beep</option>
-                    <option value="custom">Custom Audio File (WAV/MP3)</option>
-                  </select>
-                </div>
-                {editingBtn.value !== "beep" && (
-                  <div className="form-group">
-                    <label>Audio File Path</label>
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <input 
-                        type="text" 
-                        value={editingBtn.value} 
-                        onChange={(e) => setEditingBtn({ ...editingBtn, value: e.target.value })} 
-                        placeholder="e.g. C:\sounds\airhorn.mp3"
-                        style={{ flexGrow: 1 }}
-                      />
-                      <button 
-                        type="button"
-                        className="btn-browse"
-                        onClick={async () => {
-                          try {
-                            const path = await invoke<string>("select_audio_file");
-                            if (path) {
-                              setEditingBtn({ ...editingBtn, value: path });
-                            }
-                          } catch (e) {
-                            console.error(e);
-                          }
-                        }}
-                      >
-                        Browse
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-
-          <div className="edit-footer">
-            <button className="btn-clear" onClick={deleteButton}>Delete Button</button>
-            <div className="footer-right">
-              <button className="btn-cancel" onClick={cancelEditing}>Cancel</button>
-              <button className="btn-save" onClick={saveEdit}>Save Action</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Global Settings Panel */}
-      {showSettings && (
-        <div className="edit-panel">
-          <div className="edit-header">
-            <h3>Global System Settings</h3>
-          </div>
-          
-          <div className="edit-form">
-            {/* Opacity Transparency Slider */}
-            <div className="form-group">
-              <label style={{ display: "flex", justifyContent: "space-between" }}>
-                <span>Overlay Transparency</span>
-                <span>{opacity}%</span>
-              </label>
-              <input 
-                type="range" 
-                min="20" 
-                max="100" 
-                value={opacity}
-                onChange={(e) => handleOpacityChange(parseInt(e.target.value))}
-                style={{ cursor: "pointer", padding: 0, width: "100%", accentColor: "#3b82f6" }}
-              />
+              {/* Always On Top */}
+              <div className="form-group checkbox-group">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={alwaysOnTop}
+                    onChange={(e) => handleAlwaysOnTopChange(e.target.checked)}
+                  />
+                  <span>Always on top</span>
+                </label>
+              </div>
             </div>
 
-            {/* Audio Output Selector */}
-            <div className="form-group">
-              <label>Default Output Audio Device</label>
-              <select 
-                value={selectedDevice} 
-                onChange={(e) => handleDeviceChange(e.target.value)}
-              >
-                <option value="default">Default System Audio Device</option>
-                {devices.map((d) => (
-                  <option key={d.deviceId} value={d.deviceId}>
-                    {d.label || `Audio Device (${d.deviceId.slice(0, 5)})`}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Hear Yourself Option */}
-            <div className="form-group" style={{ margin: "2px 0 6px 0" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "11px", color: "var(--text-dim)" }}>
-                <input 
-                  type="checkbox" 
-                  checked={monitorSound} 
-                  onChange={(e) => handleMonitorChange(e.target.checked)} 
-                  style={{ cursor: "pointer", width: "auto", margin: 0 }}
-                />
-                <span>Hear sound in my headphones too (Monitor)</span>
-              </label>
+            <div className="edit-footer" style={{ justifyContent: "flex-end" }}>
+              <button className="btn-cancel" onClick={toggleSettings}>Close Settings</button>
             </div>
           </div>
-
-          <div className="edit-footer" style={{ justifyContent: "flex-end" }}>
-            <button className="btn-cancel" onClick={toggleSettings}>Close Settings</button>
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
