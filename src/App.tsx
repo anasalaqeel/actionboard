@@ -17,112 +17,16 @@ interface ButtonConfig {
   hotkeyName?: string;
 }
 
-const playBeep = async (volume: number = 100, deviceId?: string) => {
-  return new Promise<void>(async (resolve) => {
-    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-    activePlayback.audioContexts.push(ctx);
-    
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
-    
-    if (deviceId && deviceId !== "default" && deviceId.trim() !== "" && typeof (ctx as any).setSinkId === "function") {
-      try {
-        await (ctx as any).setSinkId(deviceId);
-      } catch (e) {
-        console.error("Failed to set sink ID for AudioContext:", e);
-      }
-    }
-
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(523.25, ctx.currentTime);
-    osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1);
-    
-    const volumeMultiplier = volume / 100;
-    gain.gain.setValueAtTime(0.2 * volumeMultiplier, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.4);
-    
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    
-    osc.start();
-    osc.stop(ctx.currentTime + 0.4);
-    
-    setTimeout(() => {
-      activePlayback.audioContexts = activePlayback.audioContexts.filter(c => c !== ctx);
-      resolve();
-    }, 400);
-  });
-};
-
-const getMimeType = (path: string) => {
-  const ext = path.split(".").pop()?.toLowerCase();
-  if (ext === "mp3") return "audio/mpeg";
-  if (ext === "wav") return "audio/wav";
-  if (ext === "ogg") return "audio/ogg";
-  return "audio/mpeg";
-};
-
-const base64ToBlob = (base64: string, mimeType: string) => {
-  const byteCharacters = atob(base64);
-  const byteNumbers = new Array(byteCharacters.length);
-  for (let i = 0; i < byteCharacters.length; i++) {
-    byteNumbers[i] = byteCharacters.charCodeAt(i);
-  }
-  const byteArray = new Uint8Array(byteNumbers);
-  return new Blob([byteArray], { type: mimeType });
-};
-
-const playCustomAudio = async (base64Data: string, filePath: string, volume: number = 100, deviceId?: string) => {
-  return new Promise<void>(async (resolve, reject) => {
-    try {
-      const mimeType = getMimeType(filePath);
-      const blob = base64ToBlob(base64Data, mimeType);
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      
-      activePlayback.audioElements.push(audio);
-      audio.onended = () => {
-        activePlayback.audioElements = activePlayback.audioElements.filter(a => a !== audio);
-        URL.revokeObjectURL(url);
-        resolve();
-      };
-      
-      audio.onerror = (e) => {
-        activePlayback.audioElements = activePlayback.audioElements.filter(a => a !== audio);
-        URL.revokeObjectURL(url);
-        reject(e);
-      };
-
-      audio.volume = volume / 100;
-      
-      if (deviceId && deviceId !== "default" && deviceId.trim() !== "" && typeof (audio as any).setSinkId === "function") {
-        try {
-          await (audio as any).setSinkId(deviceId);
-        } catch (e) {
-          console.error("Failed to set sink ID for HTMLAudioElement:", e);
-        }
-      }
-      
-      await audio.play();
-    } catch (e) {
-      console.error("Failed to play custom audio on frontend:", e);
-      reject(e);
-    }
-  });
-};
-
 interface ActivePlayback {
   audioElements: HTMLAudioElement[];
   audioContexts: AudioContext[];
+  bufferSources: AudioBufferSourceNode[];
 }
 
 const activePlayback: ActivePlayback = {
   audioElements: [],
-  audioContexts: []
+  audioContexts: [],
+  bufferSources: []
 };
 
 const getFriendlyKeyName = (key: string) => {
@@ -137,25 +41,12 @@ const getFriendlyKeyName = (key: string) => {
 };
 
 const stopAllSounds = () => {
-  activePlayback.audioElements.forEach((audio) => {
-    try {
-      audio.pause();
-      audio.currentTime = 0;
-    } catch (e) {
-      console.error("Error stopping HTMLAudioElement:", e);
-    }
-  });
+  invoke("stop_all_sounds_rs").catch(() => {});
+  activePlayback.audioElements.forEach(a => { try { a.pause(); a.currentTime = 0; } catch {} });
   activePlayback.audioElements = [];
-
-  activePlayback.audioContexts.forEach((ctx) => {
-    try {
-      if (ctx.state !== "closed") {
-        ctx.close();
-      }
-    } catch (e) {
-      console.error("Error closing AudioContext:", e);
-    }
-  });
+  activePlayback.bufferSources.forEach(s => { try { s.stop(); } catch {} });
+  activePlayback.bufferSources = [];
+  activePlayback.audioContexts.forEach(c => { try { if (c.state !== "closed") c.close(); } catch {} });
   activePlayback.audioContexts = [];
 };
 
@@ -169,14 +60,16 @@ export default function App() {
   const [buttons, setButtons] = useState<ButtonConfig[]>([]);
   const [editingBtn, setEditingBtn] = useState<ButtonConfig | null>(null);
   const [showSettings, setShowSettings] = useState<boolean>(false);
-  
+
   // Audio & Transparency settings
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [devices, setDevices] = useState<{id: string, name: string}[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<string>("default");
   const [monitorSound, setMonitorSound] = useState<boolean>(true);
   const [opacity, setOpacity] = useState<number>(100);
 
   const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(true);
+  const [micPassthrough, setMicPassthrough] = useState<boolean>(false);
+
 
   // Global hotkeys settings
   const [isRecordingHotkey, setIsRecordingHotkey] = useState<boolean>(false);
@@ -390,16 +283,42 @@ export default function App() {
     applyFocusability();
   }, [editingBtn, showSettings]);
 
+  const stopMicPassthrough = async () => {
+    try { await invoke("stop_mic_passthrough_rs"); } catch {}
+  };
+
+  const startMicPassthrough = async (deviceId: string) => {
+    try { await invoke("start_mic_passthrough_rs", { deviceName: deviceId }); } catch (e) {
+      console.error("Failed to start mic passthrough:", e);
+    }
+  };
+
+  const handleMicPassthroughChange = async (enabled: boolean) => {
+    setMicPassthrough(enabled);
+    localStorage.setItem("actionboard_mic_passthrough", enabled ? "true" : "false");
+    if (enabled && selectedDevice !== "default") {
+      await startMicPassthrough(selectedDevice);
+    } else {
+      await stopMicPassthrough();
+    }
+  };
+
   const loadAudioDevices = async () => {
     try {
-      await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => {});
-      const allDevices = await navigator.mediaDevices.enumerateDevices();
-      const outputDevices = allDevices.filter(d => d.kind === "audiooutput");
-      setDevices(outputDevices);
+      const deviceList = await invoke<{id: string, name: string}[]>("list_audio_output_devices_rs");
+      setDevices(deviceList);
 
+      let deviceId = "default";
       const savedDevice = localStorage.getItem("actionboard_output_device");
-      if (savedDevice && outputDevices.some(d => d.deviceId === savedDevice)) {
+      if (savedDevice && deviceList.some(d => d.id === savedDevice)) {
         setSelectedDevice(savedDevice);
+        deviceId = savedDevice;
+      }
+
+      const savedMic = localStorage.getItem("actionboard_mic_passthrough");
+      if (savedMic === "true" && deviceId !== "default") {
+        setMicPassthrough(true);
+        await startMicPassthrough(deviceId);
       }
     } catch (e) {
       console.error("Error loading audio devices:", e);
@@ -410,9 +329,13 @@ export default function App() {
     localStorage.setItem("actionboard_buttons", JSON.stringify(newButtons));
   };
 
-  const handleDeviceChange = (deviceId: string) => {
+  const handleDeviceChange = async (deviceId: string) => {
     setSelectedDevice(deviceId);
     localStorage.setItem("actionboard_output_device", deviceId);
+    await stopMicPassthrough();
+    if (micPassthrough && deviceId !== "default") {
+      await startMicPassthrough(deviceId);
+    }
   };
 
   const handleMonitorChange = (enabled: boolean) => {
@@ -432,7 +355,6 @@ export default function App() {
   };
 
 
-
   const handleAction = async (btn: ButtonConfig) => {
     if (editingBtn || showSettings) return; // Prevent action triggering while in configurations
     
@@ -449,10 +371,9 @@ export default function App() {
 
       if (activeConfig.actionType === "sound") {
         if (activeConfig.value === "beep") {
-          const promises = [];
-          promises.push(playBeep(vol, selectedDevice));
+          const promises = [invoke("play_beep_rs", { deviceName: selectedDevice, volume: vol / 100 })];
           if (monitorSound && selectedDevice !== "default") {
-            promises.push(playBeep(vol, "default"));
+            promises.push(invoke("play_beep_rs", { deviceName: "default", volume: vol / 100 }));
           }
           await Promise.all(promises);
         } else {
@@ -460,12 +381,9 @@ export default function App() {
             alert("No audio file selected. Please configure a valid sound file path (or choose Built-in Beep).");
             return;
           }
-          const base64 = await invoke<string>("load_audio_file", { path: activeConfig.value });
-          
-          const promises = [];
-          promises.push(playCustomAudio(base64, activeConfig.value, vol, selectedDevice));
+          const promises = [invoke("play_sound_rs", { path: activeConfig.value, deviceName: selectedDevice, volume: vol / 100 })];
           if (monitorSound && selectedDevice !== "default") {
-            promises.push(playCustomAudio(base64, activeConfig.value, vol, "default"));
+            promises.push(invoke("play_sound_rs", { path: activeConfig.value, deviceName: "default", volume: vol / 100 }));
           }
           await Promise.all(promises);
         }
@@ -484,6 +402,10 @@ export default function App() {
     buttonsRef.current = buttons;
     handleActionRef.current = handleAction;
   });
+
+  useEffect(() => {
+    return () => { stopMicPassthrough(); };
+  }, []);
 
   // Listen to global hotkey events from Rust
   useEffect(() => {
@@ -873,8 +795,8 @@ export default function App() {
                 >
                   <option value="default">Default System Audio Device</option>
                   {devices.map((d) => (
-                    <option key={d.deviceId} value={d.deviceId}>
-                      {d.label || `Audio Device (${d.deviceId.slice(0, 5)})`}
+                    <option key={d.id} value={d.id}>
+                      {d.name}
                     </option>
                   ))}
                 </select>
@@ -892,6 +814,22 @@ export default function App() {
                 </label>
               </div>
 
+              {/* Mic Passthrough — route real mic into the selected virtual device */}
+              <div className="form-group checkbox-group">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={micPassthrough}
+                    disabled={selectedDevice === "default"}
+                    onChange={(e) => handleMicPassthroughChange(e.target.checked)}
+                  />
+                  <span>
+                    Mic passthrough to output device
+                    {selectedDevice === "default" && <span style={{ opacity: 0.5 }}> (select a device above)</span>}
+                  </span>
+                </label>
+              </div>
+
               {/* Always On Top */}
               <div className="form-group checkbox-group">
                 <label className="checkbox-label">
@@ -903,6 +841,7 @@ export default function App() {
                   <span>Always on top</span>
                 </label>
               </div>
+
             </div>
 
             <div className="edit-footer" style={{ justifyContent: "flex-end" }}>

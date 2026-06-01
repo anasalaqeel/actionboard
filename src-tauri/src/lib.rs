@@ -1,7 +1,11 @@
-use std::sync::{Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::Emitter;
+use cpal::traits::{DeviceTrait, HostTrait};
+use rodio::{Decoder, OutputStream, Sink, Source};
+use std::io::BufReader;
 
 #[derive(Clone)]
 struct HotkeyConfig {
@@ -207,6 +211,209 @@ fn select_audio_file(window: tauri::Window) -> Result<String, String> {
     result
 }
 
+// ── Audio backend ──────────────────────────────────────────────────────────
+
+static ACTIVE_SINKS: OnceLock<Mutex<Vec<Arc<Sink>>>> = OnceLock::new();
+static MIC_STOP_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+
+fn get_active_sinks() -> &'static Mutex<Vec<Arc<Sink>>> {
+    ACTIVE_SINKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn get_output_device(name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if name == "default" || name.is_empty() {
+        host.default_output_device()
+    } else {
+        host.output_devices().ok()
+            .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(name)))
+            .or_else(|| host.default_output_device())
+    }
+}
+
+fn play_on_device<S>(device_name: String, volume: f32, make_source: S)
+where
+    S: FnOnce(u32, u16) -> rodio::buffer::SamplesBuffer<f32> + Send + 'static,
+{
+    thread::spawn(move || {
+        let device = match get_output_device(&device_name) { Some(d) => d, None => return };
+        let config = match device.default_output_config() { Ok(c) => c, Err(_) => return };
+        match OutputStream::try_from_device(&device) {
+            Ok((_stream, handle)) => match Sink::try_new(&handle) {
+                Ok(sink) => {
+                    let sink = Arc::new(sink);
+                    get_active_sinks().lock().unwrap().push(Arc::clone(&sink));
+                    sink.set_volume(volume);
+                    sink.append(make_source(config.sample_rate().0, config.channels()));
+                    sink.sleep_until_end();
+                    get_active_sinks().lock().unwrap().retain(|s| !Arc::ptr_eq(s, &sink));
+                }
+                Err(_) => {}
+            },
+            Err(_) => {}
+        }
+    });
+}
+
+fn generate_beep(sample_rate: u32, channels: u16) -> rodio::buffer::SamplesBuffer<f32> {
+    use std::f32::consts::PI;
+    let dur = 0.4_f32;
+    let n = (sample_rate as f32 * dur) as usize;
+    let ch = channels as usize;
+    let mut samples = Vec::with_capacity(n * ch);
+    for i in 0..n {
+        let t = i as f32 / sample_rate as f32;
+        let freq = if t < 0.1 { 523.25_f32 } else { 659.25_f32 };
+        let env = if t < 0.02 { t / 0.02 } else { (1.0 - t / dur).max(0.0) };
+        let s = (2.0 * PI * freq * t).sin() * env * 0.6;
+        for _ in 0..ch { samples.push(s); }
+    }
+    rodio::buffer::SamplesBuffer::new(channels, sample_rate, samples)
+}
+
+#[tauri::command]
+fn list_audio_output_devices_rs() -> Vec<serde_json::Value> {
+    let host = cpal::default_host();
+    let mut result = vec![serde_json::json!({"id": "default", "name": "Default System Device"})];
+    if let Ok(devices) = host.output_devices() {
+        for d in devices {
+            if let Ok(name) = d.name() {
+                result.push(serde_json::json!({ "id": name.clone(), "name": name }));
+            }
+        }
+    }
+    result
+}
+
+#[tauri::command]
+fn play_beep_rs(device_name: String, volume: f32) {
+    play_on_device(device_name, volume, generate_beep);
+}
+
+#[tauri::command]
+fn play_sound_rs(path: String, device_name: String, volume: f32) -> Result<(), String> {
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        let device = match get_output_device(&device_name) { Some(d) => d, None => return };
+        match OutputStream::try_from_device(&device) {
+            Ok((_stream, handle)) => match Sink::try_new(&handle) {
+                Ok(sink) => {
+                    let sink = Arc::new(sink);
+                    get_active_sinks().lock().unwrap().push(Arc::clone(&sink));
+                    let cursor = std::io::Cursor::new(bytes);
+                    match Decoder::new(BufReader::new(cursor)) {
+                        Ok(src) => {
+                            sink.set_volume(volume);
+                            sink.append(src.convert_samples::<f32>());
+                            sink.sleep_until_end();
+                        }
+                        Err(e) => eprintln!("Decode error: {e}"),
+                    }
+                    get_active_sinks().lock().unwrap().retain(|s| !Arc::ptr_eq(s, &sink));
+                }
+                Err(_) => {}
+            },
+            Err(e) => eprintln!("OutputStream error: {e}"),
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_all_sounds_rs() {
+    let sinks = get_active_sinks().lock().unwrap();
+    for s in sinks.iter() { s.stop(); }
+}
+
+#[tauri::command]
+fn start_mic_passthrough_rs(device_name: String) -> Result<(), String> {
+    // Stop any running passthrough first
+    if let Some(m) = MIC_STOP_TX.get() {
+        if let Some(tx) = m.lock().unwrap().take() { let _ = tx.send(()); }
+    }
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        if let Err(e) = run_mic_passthrough(device_name, stop_rx) {
+            eprintln!("Mic passthrough error: {e}");
+        }
+    });
+    *MIC_STOP_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(stop_tx);
+    Ok(())
+}
+
+fn run_mic_passthrough(device_name: String, stop_rx: std::sync::mpsc::Receiver<()>) -> Result<(), String> {
+    use cpal::traits::StreamTrait;
+
+    let host = cpal::default_host();
+    let in_dev = host.default_input_device().ok_or("No input device")?;
+    let out_dev = get_output_device(&device_name).ok_or("No output device")?;
+
+    let in_cfg = in_dev.default_input_config().map_err(|e| e.to_string())?;
+    let in_channels = in_cfg.channels() as usize;
+    let in_stream_cfg: cpal::StreamConfig = in_cfg.clone().into();
+
+    let buffer = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(8192)));
+    let buf_w = Arc::clone(&buffer);
+    let buf_r = Arc::clone(&buffer);
+
+    let in_stream = match in_cfg.sample_format() {
+        cpal::SampleFormat::F32 => in_dev.build_input_stream(
+            &in_stream_cfg,
+            move |data: &[f32], _| {
+                let mut b = buf_w.lock().unwrap();
+                for frame in data.chunks(in_channels) {
+                    let mono = frame.iter().sum::<f32>() / in_channels as f32;
+                    b.push_back(mono);
+                }
+            },
+            |e| eprintln!("Input error: {e}"), None,
+        ).map_err(|e| e.to_string())?,
+        cpal::SampleFormat::I16 => in_dev.build_input_stream(
+            &in_stream_cfg,
+            move |data: &[i16], _| {
+                let mut b = buf_w.lock().unwrap();
+                for frame in data.chunks(in_channels) {
+                    let mono = frame.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / in_channels as f32;
+                    b.push_back(mono);
+                }
+            },
+            |e| eprintln!("Input error: {e}"), None,
+        ).map_err(|e| e.to_string())?,
+        _ => return Err("Unsupported mic sample format".to_string()),
+    };
+
+    let out_cfg = out_dev.default_output_config().map_err(|e| e.to_string())?;
+    let out_channels = out_cfg.channels() as usize;
+    let out_stream_cfg: cpal::StreamConfig = out_cfg.into();
+
+    let out_stream = out_dev.build_output_stream::<f32, _, _>(
+        &out_stream_cfg,
+        move |data: &mut [f32], _| {
+            let mut b = buf_r.lock().unwrap();
+            for frame in data.chunks_mut(out_channels) {
+                let mono = b.pop_front().unwrap_or(0.0);
+                for s in frame.iter_mut() { *s = mono; }
+            }
+        },
+        |e| eprintln!("Output error: {e}"), None,
+    ).map_err(|e| e.to_string())?;
+
+    in_stream.play().map_err(|e| e.to_string())?;
+    out_stream.play().map_err(|e| e.to_string())?;
+
+    stop_rx.recv().ok(); // Block until stop signal
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_mic_passthrough_rs() {
+    if let Some(m) = MIC_STOP_TX.get() {
+        if let Some(tx) = m.lock().unwrap().take() { let _ = tx.send(()); }
+    }
+}
+
+// ── End audio backend ──────────────────────────────────────────────────────
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -223,7 +430,13 @@ pub fn run() {
             select_audio_file,
             set_window_focusable,
             set_always_on_top,
-            update_hotkeys
+            update_hotkeys,
+            list_audio_output_devices_rs,
+            play_beep_rs,
+            play_sound_rs,
+            stop_all_sounds_rs,
+            start_mic_passthrough_rs,
+            stop_mic_passthrough_rs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
