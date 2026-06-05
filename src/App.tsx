@@ -69,7 +69,14 @@ export default function App() {
 
   const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(true);
   const [micPassthrough, setMicPassthrough] = useState<boolean>(false);
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [vbCableInstalled, setVbCableInstalled] = useState<boolean | null>(null);
+  const [installingVbCable, setInstallingVbCable] = useState<boolean>(false);
 
+  const micMonitorStreamRef = useRef<MediaStream | null>(null);
+  const micMonitorCtxRef = useRef<AudioContext | null>(null);
+  const micAnimFrameRef = useRef<number | null>(null);
+  const micMonitorGenRef = useRef<number>(0);
 
   // Global hotkeys settings
   const [isRecordingHotkey, setIsRecordingHotkey] = useState<boolean>(false);
@@ -195,7 +202,7 @@ export default function App() {
       height = 520;
       if (width < 480) width = 480;
     } else if (showSettings) {
-      height = 360;
+      height = 400;
       if (width < 480) width = 480;
     }
 
@@ -348,6 +355,44 @@ export default function App() {
     localStorage.setItem("actionboard_opacity", value.toString());
   };
 
+  const stopMicMonitor = () => {
+    micMonitorGenRef.current++;
+    if (micAnimFrameRef.current) { cancelAnimationFrame(micAnimFrameRef.current); micAnimFrameRef.current = null; }
+    if (micMonitorStreamRef.current) { micMonitorStreamRef.current.getTracks().forEach(t => t.stop()); micMonitorStreamRef.current = null; }
+    const ctx = micMonitorCtxRef.current;
+    micMonitorCtxRef.current = null;
+    if (ctx && ctx.state !== "closed") { ctx.close().catch(() => {}); }
+    setMicLevel(0);
+  };
+
+  const startMicMonitor = async () => {
+    stopMicMonitor();
+    const gen = micMonitorGenRef.current;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (gen !== micMonitorGenRef.current) { stream.getTracks().forEach(t => t.stop()); return; }
+      const ctx = new AudioContext();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      ctx.createMediaStreamSource(stream).connect(analyser);
+      micMonitorStreamRef.current = stream;
+      micMonitorCtxRef.current = ctx;
+      const buf = new Uint8Array(analyser.frequencyBinCount);
+      let frameSkip = 0;
+      const tick = () => {
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+        if (++frameSkip >= 3) {
+          frameSkip = 0;
+          setMicLevel(Math.min(100, Math.round(Math.sqrt(sum / buf.length) * 400)));
+        }
+        micAnimFrameRef.current = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch (e) { console.error("Mic monitor failed:", e); }
+  };
+
   const handleAlwaysOnTopChange = (enabled: boolean) => {
     setAlwaysOnTop(enabled);
     localStorage.setItem("actionboard_always_on_top", enabled ? "true" : "false");
@@ -356,7 +401,7 @@ export default function App() {
 
 
   const handleAction = async (btn: ButtonConfig) => {
-    if (editingBtn || showSettings) return; // Prevent action triggering while in configurations
+    if (editingBtn || showSettings) return;
     
     const activeConfig = btn;
     if (activeConfig.actionType === "none") {
@@ -404,7 +449,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    return () => { stopMicPassthrough(); };
+    return () => { stopMicPassthrough(); stopMicMonitor(); };
   }, []);
 
   // Listen to global hotkey events from Rust
@@ -422,6 +467,7 @@ export default function App() {
   }, []);
 
   const startEditing = (btn: ButtonConfig) => {
+    stopMicMonitor();
     setShowSettings(false);
     setEditingBtn({ ...btn });
   };
@@ -469,9 +515,34 @@ export default function App() {
     setEditingBtn(newBtn);
   };
 
+  const checkVbCable = async () => {
+    try {
+      const installed = await invoke<boolean>("check_vbcable_rs");
+      setVbCableInstalled(installed);
+    } catch {
+      setVbCableInstalled(false);
+    }
+  };
+
+  const installVbCable = async () => {
+    setInstallingVbCable(true);
+    try {
+      await invoke("install_vbcable_rs");
+      await new Promise<void>(resolve => setTimeout(resolve, 2500));
+      await checkVbCable();
+      await loadAudioDevices();
+    } catch (e) {
+      alert(`VB-Cable install failed: ${e}`);
+    } finally {
+      setInstallingVbCable(false);
+    }
+  };
+
   const toggleSettings = () => {
     if (editingBtn) return;
-    setShowSettings(prev => !prev);
+    const next = !showSettings;
+    setShowSettings(next);
+    if (next) { startMicMonitor(); checkVbCable(); } else stopMicMonitor();
   };
 
   return (
@@ -784,6 +855,46 @@ export default function App() {
                   onChange={(e) => handleOpacityChange(parseInt(e.target.value))}
                   className="opacity-slider"
                 />
+              </div>
+
+              {/* Mic Level Meter */}
+              <div className="form-group">
+                <label style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span>Microphone Input</span>
+                  <span style={{ opacity: 0.5, fontSize: 10 }}>{micLevel > 0 ? "● LIVE" : "○ silent"}</span>
+                </label>
+                <div style={{ height: 10, background: "rgba(255,255,255,0.08)", borderRadius: 5, overflow: "hidden" }}>
+                  <div style={{
+                    height: "100%",
+                    width: `${micLevel}%`,
+                    background: micLevel > 80 ? "#ff4444" : micLevel > 50 ? "#ffaa00" : "#44dd88",
+                    borderRadius: 5,
+                    transition: "width 0.05s linear"
+                  }} />
+                </div>
+              </div>
+
+              {/* Virtual Audio Cable Status */}
+              <div className="form-group" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <label style={{ margin: 0 }}>
+                  Virtual Audio Cable
+                  <span style={{ opacity: 0.5, fontSize: 10, display: "block" }}>Required to route sounds as mic input</span>
+                </label>
+                {vbCableInstalled === null ? (
+                  <span style={{ opacity: 0.4, fontSize: 11 }}>Checking...</span>
+                ) : vbCableInstalled ? (
+                  <span style={{ color: "#44dd88", fontSize: 11, fontWeight: 600 }}>✓ Installed</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-save"
+                    style={{ padding: "4px 12px", fontSize: 11 }}
+                    disabled={installingVbCable}
+                    onClick={installVbCable}
+                  >
+                    {installingVbCable ? "Installing..." : "Install Driver"}
+                  </button>
+                )}
               </div>
 
               {/* Audio Output Selector */}

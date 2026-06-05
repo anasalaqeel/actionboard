@@ -414,6 +414,49 @@ fn stop_mic_passthrough_rs() {
 
 // ── End audio backend ──────────────────────────────────────────────────────
 
+// ── VB-Cable driver management ─────────────────────────────────────────────
+
+#[tauri::command]
+fn check_vbcable_rs() -> bool {
+    let host = cpal::default_host();
+    host.output_devices()
+        .map(|devs| devs.filter_map(|d| d.name().ok()).any(|n| n.contains("CABLE")))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn install_vbcable_rs(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    let installer = app.path().resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("VBCABLE_Setup_x64.exe");
+
+    if !installer.exists() {
+        return Err("Installer not found in app resources".to_string());
+    }
+
+    let installer_str = installer.to_str()
+        .ok_or("Installer path contains non-UTF-8 characters")?
+        .replace('\'', "''");
+    let script = format!(
+        "try {{ $p = Start-Process -FilePath '{}' -ArgumentList '/S' -Verb RunAs -PassThru -Wait; exit $p.ExitCode }} catch {{ exit 1 }}",
+        installer_str
+    );
+
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Installation cancelled or failed".to_string())
+    }
+}
+
+// ── End VB-Cable driver management ─────────────────────────────────────────
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -436,7 +479,9 @@ pub fn run() {
             play_sound_rs,
             stop_all_sounds_rs,
             start_mic_passthrough_rs,
-            stop_mic_passthrough_rs
+            stop_mic_passthrough_rs,
+            check_vbcable_rs,
+            install_vbcable_rs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
