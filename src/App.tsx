@@ -40,8 +40,8 @@ const getFriendlyKeyName = (key: string) => {
   return key.charAt(0).toUpperCase() + key.slice(1);
 };
 
-const stopAllSounds = () => {
-  invoke("stop_all_sounds_rs").catch(() => {});
+const stopAllSounds = async () => {
+  try { await invoke("stop_all_sounds_rs"); } catch {}
   activePlayback.audioElements.forEach(a => { try { a.pause(); a.currentTime = 0; } catch {} });
   activePlayback.audioElements = [];
   activePlayback.bufferSources.forEach(s => { try { s.stop(); } catch {} });
@@ -401,7 +401,7 @@ export default function App() {
 
 
   const handleAction = async (btn: ButtonConfig) => {
-    if (editingBtn || showSettings) return;
+    if (editingBtn) return;
     
     const activeConfig = btn;
     if (activeConfig.actionType === "none") {
@@ -412,25 +412,35 @@ export default function App() {
     const vol = activeConfig.volume !== undefined ? activeConfig.volume : 100;
 
     try {
-      stopAllSounds();
+      await stopAllSounds();
 
       if (activeConfig.actionType === "sound") {
         if (activeConfig.value === "beep") {
-          const promises = [invoke("play_beep_rs", { deviceName: selectedDevice, volume: vol / 100 })];
-          if (monitorSound && selectedDevice !== "default") {
-            promises.push(invoke("play_beep_rs", { deviceName: "default", volume: vol / 100 }));
+          if (micPassthrough) {
+            await invoke("inject_beep_rs", { volume: vol / 100 });
+            if (monitorSound) await invoke("play_beep_rs", { deviceName: "default", volume: vol / 100 });
+          } else {
+            const promises = [invoke("play_beep_rs", { deviceName: selectedDevice, volume: vol / 100 })];
+            if (monitorSound && selectedDevice !== "default") {
+              promises.push(invoke("play_beep_rs", { deviceName: "default", volume: vol / 100 }));
+            }
+            await Promise.all(promises);
           }
-          await Promise.all(promises);
         } else {
           if (!activeConfig.value) {
             alert("No audio file selected. Please configure a valid sound file path (or choose Built-in Beep).");
             return;
           }
-          const promises = [invoke("play_sound_rs", { path: activeConfig.value, deviceName: selectedDevice, volume: vol / 100 })];
-          if (monitorSound && selectedDevice !== "default") {
-            promises.push(invoke("play_sound_rs", { path: activeConfig.value, deviceName: "default", volume: vol / 100 }));
+          if (micPassthrough) {
+            await invoke("inject_sound_rs", { path: activeConfig.value, volume: vol / 100 });
+            if (monitorSound) await invoke("play_sound_rs", { path: activeConfig.value, deviceName: "default", volume: vol / 100 });
+          } else {
+            const promises = [invoke("play_sound_rs", { path: activeConfig.value, deviceName: selectedDevice, volume: vol / 100 })];
+            if (monitorSound && selectedDevice !== "default") {
+              promises.push(invoke("play_sound_rs", { path: activeConfig.value, deviceName: "default", volume: vol / 100 }));
+            }
+            await Promise.all(promises);
           }
-          await Promise.all(promises);
         }
       } else if (activeConfig.actionType === "program") {
         await invoke("execute_program", { path: activeConfig.value, args: activeConfig.args });

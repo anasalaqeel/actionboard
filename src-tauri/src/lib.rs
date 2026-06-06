@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 use tauri::Emitter;
@@ -215,9 +216,20 @@ fn select_audio_file(window: tauri::Window) -> Result<String, String> {
 
 static ACTIVE_SINKS: OnceLock<Mutex<Vec<Arc<Sink>>>> = OnceLock::new();
 static MIC_STOP_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+static INJECT_BUFFER: OnceLock<Mutex<VecDeque<f32>>> = OnceLock::new();
+static PASSTHROUGH_FMT: OnceLock<Mutex<Option<(u32, u16)>>> = OnceLock::new();
+static PASSTHROUGH_ID: AtomicU64 = AtomicU64::new(0);
 
 fn get_active_sinks() -> &'static Mutex<Vec<Arc<Sink>>> {
     ACTIVE_SINKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn get_inject_buffer() -> &'static Mutex<VecDeque<f32>> {
+    INJECT_BUFFER.get_or_init(|| Mutex::new(VecDeque::with_capacity(192000)))
+}
+
+fn get_passthrough_fmt() -> &'static Mutex<Option<(u32, u16)>> {
+    PASSTHROUGH_FMT.get_or_init(|| Mutex::new(None))
 }
 
 fn get_output_device(name: &str) -> Option<cpal::Device> {
@@ -323,86 +335,121 @@ fn play_sound_rs(path: String, device_name: String, volume: f32) -> Result<(), S
 fn stop_all_sounds_rs() {
     let sinks = get_active_sinks().lock().unwrap();
     for s in sinks.iter() { s.stop(); }
+    get_inject_buffer().lock().unwrap().clear();
 }
 
 #[tauri::command]
 fn start_mic_passthrough_rs(device_name: String) -> Result<(), String> {
-    // Stop any running passthrough first
+    let my_id = PASSTHROUGH_ID.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(m) = MIC_STOP_TX.get() {
         if let Some(tx) = m.lock().unwrap().take() { let _ = tx.send(()); }
     }
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    thread::spawn(move || {
-        if let Err(e) = run_mic_passthrough(device_name, stop_rx) {
-            eprintln!("Mic passthrough error: {e}");
-        }
-    });
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    thread::spawn(move || run_mic_passthrough(device_name, stop_rx, my_id, ready_tx));
     *MIC_STOP_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(stop_tx);
-    Ok(())
+    ready_rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or(Err("Mic passthrough timed out while opening audio devices".to_string()))
 }
 
-fn run_mic_passthrough(device_name: String, stop_rx: std::sync::mpsc::Receiver<()>) -> Result<(), String> {
+fn run_mic_passthrough(
+    device_name: String,
+    stop_rx: std::sync::mpsc::Receiver<()>,
+    my_id: u64,
+    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
+) {
     use cpal::traits::StreamTrait;
 
-    let host = cpal::default_host();
-    let in_dev = host.default_input_device().ok_or("No input device")?;
-    let out_dev = get_output_device(&device_name).ok_or("No output device")?;
+    let result: Result<(cpal::Stream, cpal::Stream), String> = (|| {
+        let host = cpal::default_host();
+        let in_dev = host.default_input_device().ok_or("No input device")?;
+        let out_dev = get_output_device(&device_name).ok_or("No output device")?;
 
-    let in_cfg = in_dev.default_input_config().map_err(|e| e.to_string())?;
-    let in_channels = in_cfg.channels() as usize;
-    let in_stream_cfg: cpal::StreamConfig = in_cfg.clone().into();
+        let in_cfg = in_dev.default_input_config().map_err(|e| e.to_string())?;
+        let in_channels = in_cfg.channels() as usize;
+        let in_stream_cfg: cpal::StreamConfig = in_cfg.clone().into();
 
-    let buffer = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(8192)));
-    let buf_w = Arc::clone(&buffer);
-    let buf_r = Arc::clone(&buffer);
+        let buffer = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(8192)));
+        let buf_w = Arc::clone(&buffer);
+        let buf_r = Arc::clone(&buffer);
 
-    let in_stream = match in_cfg.sample_format() {
-        cpal::SampleFormat::F32 => in_dev.build_input_stream(
-            &in_stream_cfg,
-            move |data: &[f32], _| {
-                let mut b = buf_w.lock().unwrap();
-                for frame in data.chunks(in_channels) {
-                    let mono = frame.iter().sum::<f32>() / in_channels as f32;
-                    b.push_back(mono);
+        let in_stream = match in_cfg.sample_format() {
+            cpal::SampleFormat::F32 => in_dev.build_input_stream(
+                &in_stream_cfg,
+                move |data: &[f32], _| {
+                    let mut b = buf_w.lock().unwrap();
+                    for frame in data.chunks(in_channels) {
+                        let mono = frame.iter().sum::<f32>() / in_channels as f32;
+                        b.push_back(mono);
+                    }
+                },
+                |e| eprintln!("Input error: {e}"), None,
+            ).map_err(|e| e.to_string())?,
+            cpal::SampleFormat::I16 => in_dev.build_input_stream(
+                &in_stream_cfg,
+                move |data: &[i16], _| {
+                    let mut b = buf_w.lock().unwrap();
+                    for frame in data.chunks(in_channels) {
+                        let mono = frame.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / in_channels as f32;
+                        b.push_back(mono);
+                    }
+                },
+                |e| eprintln!("Input error: {e}"), None,
+            ).map_err(|e| e.to_string())?,
+            _ => return Err("Unsupported mic sample format".to_string()),
+        };
+
+        let out_cfg = out_dev.default_output_config().map_err(|e| e.to_string())?;
+        let out_channels = out_cfg.channels() as usize;
+        let out_sample_rate = out_cfg.sample_rate().0;
+        let out_stream_cfg: cpal::StreamConfig = out_cfg.into();
+
+        *get_passthrough_fmt().lock().unwrap() = Some((out_sample_rate, out_channels as u16));
+
+        let out_stream = out_dev.build_output_stream::<f32, _, _>(
+            &out_stream_cfg,
+            move |data: &mut [f32], _| {
+                let mut mic = buf_r.lock().unwrap();
+                let mut inj = get_inject_buffer().lock().unwrap();
+                for frame in data.chunks_mut(out_channels) {
+                    let mic_s = mic.pop_front().unwrap_or(0.0);
+                    let inj_s = inj.pop_front().unwrap_or(0.0);
+                    let mixed = (mic_s + inj_s).clamp(-1.0, 1.0);
+                    for s in frame.iter_mut() { *s = mixed; }
                 }
             },
-            |e| eprintln!("Input error: {e}"), None,
-        ).map_err(|e| e.to_string())?,
-        cpal::SampleFormat::I16 => in_dev.build_input_stream(
-            &in_stream_cfg,
-            move |data: &[i16], _| {
-                let mut b = buf_w.lock().unwrap();
-                for frame in data.chunks(in_channels) {
-                    let mono = frame.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / in_channels as f32;
-                    b.push_back(mono);
-                }
-            },
-            |e| eprintln!("Input error: {e}"), None,
-        ).map_err(|e| e.to_string())?,
-        _ => return Err("Unsupported mic sample format".to_string()),
-    };
-
-    let out_cfg = out_dev.default_output_config().map_err(|e| e.to_string())?;
-    let out_channels = out_cfg.channels() as usize;
-    let out_stream_cfg: cpal::StreamConfig = out_cfg.into();
-
-    let out_stream = out_dev.build_output_stream::<f32, _, _>(
-        &out_stream_cfg,
-        move |data: &mut [f32], _| {
-            let mut b = buf_r.lock().unwrap();
-            for frame in data.chunks_mut(out_channels) {
-                let mono = b.pop_front().unwrap_or(0.0);
-                for s in frame.iter_mut() { *s = mono; }
+            |e| eprintln!("Output error: {e}"), None,
+        ).map_err(|e| {
+            if PASSTHROUGH_ID.load(Ordering::SeqCst) == my_id {
+                *get_passthrough_fmt().lock().unwrap() = None;
             }
-        },
-        |e| eprintln!("Output error: {e}"), None,
-    ).map_err(|e| e.to_string())?;
+            e.to_string()
+        })?;
 
-    in_stream.play().map_err(|e| e.to_string())?;
-    out_stream.play().map_err(|e| e.to_string())?;
+        in_stream.play().map_err(|e| e.to_string())?;
+        out_stream.play().map_err(|e| e.to_string())?;
 
-    stop_rx.recv().ok(); // Block until stop signal
-    Ok(())
+        Ok((in_stream, out_stream))
+    })();
+
+    match result {
+        Err(e) => {
+            if PASSTHROUGH_ID.load(Ordering::SeqCst) == my_id {
+                *get_passthrough_fmt().lock().unwrap() = None;
+            }
+            let _ = ready_tx.send(Err(e));
+        }
+        Ok((in_stream, out_stream)) => {
+            let _ = ready_tx.send(Ok(()));
+            stop_rx.recv().ok();
+            drop(in_stream);
+            drop(out_stream);
+            if PASSTHROUGH_ID.load(Ordering::SeqCst) == my_id {
+                *get_passthrough_fmt().lock().unwrap() = None;
+                get_inject_buffer().lock().unwrap().clear();
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -413,6 +460,64 @@ fn stop_mic_passthrough_rs() {
 }
 
 // ── End audio backend ──────────────────────────────────────────────────────
+
+// ── Sound injection into mic stream ───────────────────────────────────────
+
+#[tauri::command]
+fn inject_sound_rs(path: String, volume: f32) -> Result<(), String> {
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let fmt = *get_passthrough_fmt().lock().unwrap();
+    let (target_rate, _) = fmt.ok_or_else(|| "Mic passthrough is not active".to_string())?;
+    let cursor = std::io::Cursor::new(bytes);
+    let decoder = Decoder::new(BufReader::new(cursor)).map_err(|e| e.to_string())?;
+    let src_channels = (decoder.channels() as usize).max(1);
+    let src_rate = decoder.sample_rate();
+
+    // Collect all interleaved samples then extract left channel → mono
+    let all: Vec<f32> = decoder.convert_samples::<f32>().collect();
+    let mono_src: Vec<f32> = if src_channels == 1 {
+        all
+    } else {
+        all.chunks(src_channels).map(|f| f[0]).collect()
+    };
+
+    if src_rate == 0 {
+        return Err("Sound file has invalid sample rate (0)".to_string());
+    }
+
+    // Linear-interpolation resample to target_rate
+    let mono: Vec<f32> = if src_rate == target_rate {
+        mono_src.into_iter().map(|s| s * volume).collect()
+    } else {
+        let ratio = target_rate as f64 / src_rate as f64;
+        let out_len = ((mono_src.len() as f64) * ratio).ceil() as usize;
+        (0..out_len).map(|i| {
+            let pos = i as f64 / ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let s0 = mono_src.get(idx).copied().unwrap_or(0.0);
+            let s1 = mono_src.get(idx + 1).copied().unwrap_or(0.0);
+            (s0 * (1.0 - frac) + s1 * frac) * volume
+        }).collect()
+    };
+
+    if mono.is_empty() {
+        return Err(format!("Sound file produced 0 samples (src_channels={src_channels}, src_rate={src_rate})"));
+    }
+    get_inject_buffer().lock().unwrap().extend(mono);
+    Ok(())
+}
+
+#[tauri::command]
+fn inject_beep_rs(volume: f32) -> Result<(), String> {
+    let fmt = *get_passthrough_fmt().lock().unwrap();
+    let (target_rate, _) = fmt.ok_or_else(|| "Mic passthrough is not active".to_string())?;
+    let samples: Vec<f32> = generate_beep(target_rate, 1).map(|s| s * volume).collect();
+    get_inject_buffer().lock().unwrap().extend(samples);
+    Ok(())
+}
+
+// ── End sound injection ────────────────────────────────────────────────────
 
 // ── VB-Cable driver management ─────────────────────────────────────────────
 
@@ -481,7 +586,9 @@ pub fn run() {
             start_mic_passthrough_rs,
             stop_mic_passthrough_rs,
             check_vbcable_rs,
-            install_vbcable_rs
+            install_vbcable_rs,
+            inject_sound_rs,
+            inject_beep_rs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
