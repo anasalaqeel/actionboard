@@ -2,8 +2,8 @@ import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
+import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
 import "./App.css";
-
 interface ButtonConfig {
   id: number;
   label: string;
@@ -72,6 +72,10 @@ export default function App() {
   const [micLevel, setMicLevel] = useState<number>(0);
   const [vbCableInstalled, setVbCableInstalled] = useState<boolean | null>(null);
   const [installingVbCable, setInstallingVbCable] = useState<boolean>(false);
+
+  const [launchOnStartup, setLaunchOnStartup] = useState<boolean>(true);
+  const [fullyClose, setFullyClose] = useState<boolean>(false);
+  const fullyCloseRef = useRef(fullyClose);
 
   const micMonitorStreamRef = useRef<MediaStream | null>(null);
   const micMonitorCtxRef = useRef<AudioContext | null>(null);
@@ -186,6 +190,47 @@ export default function App() {
 
     loadAudioDevices();
     syncHotkeysWithBackend(initialButtons);
+
+    const checkAutostart = async () => {
+      try {
+        const initialized = localStorage.getItem("actionboard_autostart_initialized");
+        if (initialized !== "true") {
+          await enable();
+          localStorage.setItem("actionboard_autostart_initialized", "true");
+          setLaunchOnStartup(true);
+        } else {
+          const enabled = await isEnabled();
+          setLaunchOnStartup(enabled);
+        }
+      } catch (e) {
+        console.error("Autostart check error", e);
+      }
+    };
+    checkAutostart();
+
+    const savedFullyClose = localStorage.getItem("actionboard_fully_close");
+    if (savedFullyClose !== null) {
+      setFullyClose(savedFullyClose === "true");
+    }
+  }, []);
+
+  useEffect(() => {
+    fullyCloseRef.current = fullyClose;
+  }, [fullyClose]);
+
+  useEffect(() => {
+    const unlisten = getCurrentWindow().onCloseRequested(async (event) => {
+      if (!fullyCloseRef.current) {
+        event.preventDefault();
+        const appWindow = getCurrentWindow();
+        await appWindow.hide();
+      } else {
+        invoke("exit_app");
+      }
+    });
+    return () => {
+      unlisten.then(f => f());
+    };
   }, []);
 
   // Auto-resize window to fit actual rendered content — DOM measurement avoids formula drift
@@ -584,9 +629,17 @@ export default function App() {
           </button>
           <button 
             type="button"
+            className="window-control-btn minimize-btn"
+            onClick={() => getCurrentWindow().minimize()}
+            title="Minimize ActionBoard"
+          >
+            −
+          </button>
+          <button 
+            type="button"
             className="window-control-btn close-btn"
-            onClick={() => invoke("exit_app")}
-            title="Exit ActionBoard"
+            onClick={() => getCurrentWindow().close()}
+            title="Close ActionBoard"
           >
             ✕
           </button>
@@ -960,6 +1013,41 @@ export default function App() {
                     onChange={(e) => handleAlwaysOnTopChange(e.target.checked)}
                   />
                   <span>Always on top</span>
+                </label>
+              </div>
+
+              {/* Launch on Startup */}
+              <div className="form-group checkbox-group">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={launchOnStartup}
+                    onChange={async (e) => {
+                      const enabled = e.target.checked;
+                      setLaunchOnStartup(enabled);
+                      try {
+                        if (enabled) await enable();
+                        else await disable();
+                      } catch(err) { console.error(err); }
+                    }}
+                  />
+                  <span>Launch ActionBoard on Windows startup</span>
+                </label>
+              </div>
+
+              {/* Fully Close on X */}
+              <div className="form-group checkbox-group">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={fullyClose}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setFullyClose(enabled);
+                      localStorage.setItem("actionboard_fully_close", enabled ? "true" : "false");
+                    }}
+                  />
+                  <span>Fully close ActionBoard when clicking X (otherwise minimizes to tray)</span>
                 </label>
               </div>
 

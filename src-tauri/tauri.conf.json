@@ -17,6 +17,7 @@
         "width": 664,
         "height": 120,
         "resizable": false,
+        "minimizable": true,
         "maximizable": false,
         "transparent": true,
         "decorations": false,
